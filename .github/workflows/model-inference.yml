@@ -1,0 +1,51 @@
+name: Seed VC CPU conversion
+on:
+  push:
+    paths:
+      - '.github/workflows/model-inference.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  conversion:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      CUDA_VISIBLE_DEVICES: ''
+      OMP_NUM_THREADS: '4'
+      GIT_LFS_SKIP_SMUDGE: '1'
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+      - name: Install CPU dependencies
+        run: |
+          mkdir -p evidence
+          (nproc; free -h; df -h .) | tee evidence/resources.txt
+          sudo apt-get update -qq
+          sudo apt-get install -y espeak-ng ffmpeg libsndfile1 portaudio19-dev
+          git clone --depth 1 https://github.com/Plachtaa/seed-vc.git upstream
+          git -C upstream rev-parse HEAD | tee evidence/commit.txt
+          pip install --no-cache-dir torch==2.4.0 torchvision==0.19.0 torchaudio==2.4.0 --index-url https://download.pytorch.org/whl/cpu
+          grep -vE '^(torch|torchaudio|torchvision)( |==|$)' upstream/requirements.txt > requirements-cpu.txt
+          pip install --no-cache-dir -r requirements-cpu.txt
+          python -c "import torch; assert not torch.cuda.is_available()"
+      - name: Convert synthetic speech
+        run: |
+          espeak-ng -v en-us -w evidence/source.wav 'This is a test of voice conversion using CPU only.'
+          espeak-ng -v en+f3 -w evidence/reference.wav 'An original synthetic target voice for a controlled benchmark.'
+          cd upstream
+          /usr/bin/time -v python inference.py --source ../evidence/source.wav --target ../evidence/reference.wav --output ../evidence --diffusion-steps 10 --f0-condition False --fp16 False 2>&1 | tee ../evidence/metrics.txt
+          test -n "$(find ../evidence -name '*.wav' ! -name source.wav ! -name reference.wav -size +10k -print -quit)"
+      - name: Final resource snapshot
+        if: always()
+        run: (free -h; df -h .) | tee evidence/resources-final.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: inference-evidence
+          path: evidence/
+          retention-days: 3
